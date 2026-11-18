@@ -120,6 +120,63 @@ def test_wrong_chunk_size_and_index(tmp_path):
     assert put(c, "0" * 32, 0, chunks_of(DATA)[0]).status_code == 404
 
 
+def _assert_nothing_recorded(tmp_path, c, tid):
+    """超限请求不得登记分块、不得落临时文件或分块文件。"""
+    st = c.get(f"/api/tasks/{tid}").json()
+    assert st["received_chunks"] == []
+    assert list((tmp_path / "data" / "tmp").iterdir()) == []
+    assert not (tmp_path / "data" / "chunks" / tid).exists()
+
+
+def test_oversize_chunk_with_content_length_rejected(tmp_path):
+    """Content-Length 已声明超限：不读请求体即拒绝。"""
+    c = make_client(tmp_path)
+    tid = make_task(c, DATA)
+    big = b"x" * (CHUNK_SIZE + 1)  # 超过 1 MiB
+    r = put(c, tid, 0, big)  # httpx 自动带 Content-Length
+    assert r.status_code == 400
+    assert "chunk size mismatch" in r.json()["detail"]
+    _assert_nothing_recorded(tmp_path, c, tid)
+    # 拒绝后正常上传不受影响
+    assert put(c, tid, 0, chunks_of(DATA)[0]).status_code == 200
+
+
+def test_oversize_chunked_body_rejected_before_full_read(tmp_path):
+    """无 Content-Length（chunked）分多次发送：越界即拒，不登记、不留临时文件。
+
+    注：TestClient 会先把生成器消费完再交给应用，「读到一半即拒」的
+    端到端证明在 tests/test_live.py 里用裸 socket 对真实 uvicorn 验证。
+    """
+    c = make_client(tmp_path)
+    tid = make_task(c, DATA)
+
+    def gen():
+        for _ in range(4):  # 4 × 512 KiB = 2 MiB，远超 1 MiB 上限
+            yield b"y" * (512 * 1024)
+
+    # 生成器内容 → httpx 使用 Transfer-Encoding: chunked，无 Content-Length
+    r = c.put(f"/api/tasks/{tid}/chunks/0", content=gen())
+    assert r.status_code == 400
+    assert "chunk size mismatch" in r.json()["detail"]
+    _assert_nothing_recorded(tmp_path, c, tid)
+    assert put(c, tid, 0, chunks_of(DATA)[0]).status_code == 200
+
+
+def test_exact_size_chunked_body_accepted(tmp_path):
+    """chunked 传输但大小恰好等于预期：正常接收。"""
+    c = make_client(tmp_path)
+    tid = make_task(c, DATA)
+    first = chunks_of(DATA)[0]
+
+    def gen():
+        for i in range(0, len(first), 100_000):  # 不规则分段发送
+            yield first[i : i + 100_000]
+
+    r = c.put(f"/api/tasks/{tid}/chunks/0", content=gen())
+    assert r.status_code == 200, r.text
+    assert c.get(f"/api/tasks/{tid}").json()["received_chunks"] == [0]
+
+
 def test_finalize_with_missing_chunks_then_complete(tmp_path):
     c = make_client(tmp_path)
     tid = make_task(c, DATA)

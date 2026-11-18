@@ -5,6 +5,8 @@
 ## 功能
 
 - 浏览器创建任务时提交 **文件大小 + SHA-256**，按 **1 MiB** 分块上传
+- 浏览器端 SHA-256 按 **4 MiB 分段增量计算**（`app/static/sha256.js`），任意时刻只持有一个切片，**不把整份文件读入内存**，结果与整包摘要完全一致
+- 服务端分块接收 **限量流式读取**：Content-Length 与预期不符时不读请求体即拒绝（400）；无 Content-Length 的 chunked 请求在收到超过 1 MiB 的瞬间即拒绝，**不登记分块、不留临时文件**，并发超限上传不会耗尽内存
 - 重开页面可查看各任务 **已收/缺失分块** 并补齐（断点续传）
 - 相同分块同内容重传 **幂等去重**；异内容 **拒绝并保留原块**（409）
 - 提交完成时服务端核对 **分块齐全、总大小、整体 SHA-256**，通过才发布下载
@@ -39,7 +41,7 @@ DATA_DIR=data .venv/bin/uvicorn app.main:app --port 8000
 | POST | `/api/tasks` | 创建任务 `{filename, size, sha256}`，返回 `task_id` 与分块参数 |
 | GET | `/api/tasks` | 任务列表（状态、已收分块数） |
 | GET | `/api/tasks/{id}` | 任务详情：`received_chunks` / `missing_chunks` / `state` |
-| PUT | `/api/tasks/{id}/chunks/{i}` | 上传第 i 块（1 MiB，最后一块按实际大小）。同内容重传返回 `deduplicated:true`；异内容 409 |
+| PUT | `/api/tasks/{id}/chunks/{i}` | 上传第 i 块（1 MiB，最后一块按实际大小）。大小不符（含超限）即拒绝 400：Content-Length 不符时不读请求体；chunked 请求越界即拒。同内容重传返回 `deduplicated:true`；异内容 409 |
 | POST | `/api/tasks/{id}/finalize` | 核对分块+大小+摘要，通过则发布；缺块返回 409+`missing_chunks`；摘要不符标记 `failed` |
 | GET | `/api/tasks/{id}/download` | 下载已发布的包（未发布返回 409） |
 
@@ -59,8 +61,9 @@ DATA_DIR=data .venv/bin/uvicorn app.main:app --port 8000
 .venv/bin/python -m pytest tests/ -v
 ```
 
-- `tests/test_app.py`（14 项）：完整流程、续传、幂等去重、异内容拒绝、缺块补传、摘要拒绝、磁盘失败注入（chunk 上传 / finalize 两条路径）、重启恢复、空文件、参数校验。
-- `tests/test_live.py`（3 项）：两个 uvicorn 进程并发上传/并发提交同一任务、kill -9 后重启续传、已发布包重启后可下载、跨进程同块并发去重。
+- `tests/test_app.py`（17 项）：完整流程、续传、幂等去重、异内容拒绝、缺块补传、摘要拒绝、磁盘失败注入（chunk 上传 / finalize 两条路径）、重启恢复、空文件、参数校验、超限分块拒绝（Content-Length 与 chunked 两种路径，拒绝后不登记、不留临时文件）、chunked 正常块接收。
+- `tests/test_live.py`（5 项）：两个 uvicorn 进程并发上传/并发提交同一任务、kill -9 后重启续传、已发布包重启后可下载、跨进程同块并发去重；裸 socket 验证超限拒绝时机（chunked 未发完即 400、Content-Length 超限零字节即 400）。
+- `tests/test_sha256_js.py`（21 项，需 node）：浏览器端 `sha256.js` 标准向量，及 20 种尺寸（含 64 字节分组边界、4 MiB 切片边界、8 MiB 大文件）在 伪随机分段 / 4 MiB 分段 / 逐字节 三种喂法下与 Python hashlib 整包摘要逐一对比一致。
 
 ## 数据布局（`DATA_DIR`）
 

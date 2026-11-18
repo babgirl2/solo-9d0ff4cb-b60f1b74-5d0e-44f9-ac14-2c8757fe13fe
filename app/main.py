@@ -30,6 +30,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import storage as storage_mod
@@ -69,6 +70,48 @@ def _expected_chunk_size(task, index: int) -> int:
     return task["size"] - task["chunk_size"] * (task["total_chunks"] - 1)
 
 
+async def _read_chunk_body(request: Request, expected: int) -> bytes:
+    """Read a chunk request body, never holding more than *expected* bytes.
+
+    Rejects oversize bodies as soon as the boundary is crossed instead of
+    reading the whole request into memory:
+      * if Content-Length is declared and does not match *expected*, the
+        request is rejected without reading any body bytes;
+      * otherwise (chunked / unknown length) the stream is consumed piece by
+        piece and rejected the moment more than *expected* bytes have arrived.
+    A rejected request is never recorded and never touches the temp dir.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            declared_len = int(declared)
+        except ValueError:
+            raise HTTPException(400, "invalid Content-Length header")
+        if declared_len != expected:
+            raise HTTPException(
+                400,
+                f"chunk size mismatch: expected {expected}, got {declared_len}",
+            )
+
+    parts = []
+    received = 0
+    async for piece in request.stream():
+        received += len(piece)
+        if received > expected:
+            raise HTTPException(
+                400,
+                f"chunk size mismatch: expected {expected},"
+                f" got more than {expected}",
+            )
+        parts.append(piece)
+    data = b"".join(parts)
+    if len(data) != expected:
+        raise HTTPException(
+            400, f"chunk size mismatch: expected {expected}, got {len(data)}"
+        )
+    return data
+
+
 def create_app(data_dir=None) -> FastAPI:
     data_dir = Path(data_dir or os.environ.get("DATA_DIR", "data")).resolve()
     storage = Storage(data_dir)
@@ -77,6 +120,7 @@ def create_app(data_dir=None) -> FastAPI:
     storage.cleanup_stale_tmp()
 
     app = FastAPI(title="Incident Package Uploader")
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     # ------------------------------------------------------------- helpers
     def get_task_or_404(conn, task_id: str):
@@ -180,7 +224,6 @@ def create_app(data_dir=None) -> FastAPI:
 
     @app.put("/api/tasks/{task_id}/chunks/{index}")
     async def put_chunk(task_id: str, index: int, request: Request):
-        data = await request.body()
         conn = connect(storage.db_path)
         try:
             task = get_task_or_404(conn, task_id)
@@ -191,10 +234,9 @@ def create_app(data_dir=None) -> FastAPI:
             if not 0 <= index < task["total_chunks"]:
                 raise HTTPException(400, "chunk index out of range")
             expected = _expected_chunk_size(task, index)
-            if len(data) != expected:
-                raise HTTPException(
-                    400, f"chunk size mismatch: expected {expected}, got {len(data)}"
-                )
+            # Bounded read: rejects oversize bodies as soon as the limit is
+            # crossed, so a huge or never-ending upload cannot exhaust memory.
+            data = await _read_chunk_body(request, expected)
 
             digest = hashlib.sha256(data).hexdigest()
             final_path = storage.chunk_path(task_id, index)

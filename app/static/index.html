@@ -37,7 +37,8 @@
 </head>
 <body>
 <h1>事故诊断包上传（1 MiB 分块 · 断点续传 · 校验后发布）</h1>
-<p class="muted">创建任务时提交文件大小与 SHA-256；分块上传，刷新或重开页面后可查看已收分块并补齐；
+<p class="muted">创建任务时提交文件大小与 SHA-256（浏览器按 4 MiB 分段增量计算，不把整份文件读入内存）；
+分块上传，刷新或重开页面后可查看已收分块并补齐；
 提交完成时服务端核对分块、总大小与摘要，全部通过才开放下载。摘要不符将拒绝发布，需重新创建任务。</p>
 
 <section>
@@ -67,13 +68,27 @@
   <div id="taskList"></div>
 </section>
 
+<script src="/static/sha256.js"></script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const hexOf = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
 const fmtSize = n => n >= 1048576 ? (n/1048576).toFixed(2) + " MiB" : (n/1024).toFixed(1) + " KiB";
 
-let pickedFile = null, pickedSha = null;
+let pickedFile = null, pickedSha = null, hashJob = 0;
+
+const HASH_SLICE = 4 * 1024 * 1024;  // 每次只读 4 MiB，内存占用有界
+
+/* 逐段计算整包 SHA-256：与一次性整包 digest 的结果完全一致，
+   但任意时刻只持有一个切片，大文件不会撑爆内存。 */
+async function hashFile(file, onProgress) {
+  const h = new SHA256();
+  for (let off = 0; off < file.size; off += HASH_SLICE) {
+    const slice = file.slice(off, Math.min(off + HASH_SLICE, file.size));
+    h.update(new Uint8Array(await slice.arrayBuffer()));
+    if (onProgress) onProgress(Math.min(off + HASH_SLICE, file.size), file.size);
+  }
+  return h.digestHex();
+}
 
 async function api(method, url, body) {
   const opt = { method };
@@ -105,12 +120,24 @@ async function putChunk(taskId, index, blob, attempts = 4) {
 }
 
 $("fileInput").onchange = async () => {
+  const job = ++hashJob;  // 重新选择文件时作废旧任务的结果
   pickedFile = $("fileInput").files[0] || null;
   pickedSha = null; $("createBtn").disabled = true;
   if (!pickedFile) { $("fileInfo").textContent = ""; return; }
   $("fileInfo").textContent = "正在计算 SHA-256 …";
-  const buf = await pickedFile.arrayBuffer();
-  pickedSha = hexOf(await crypto.subtle.digest("SHA-256", buf));
+  try {
+    const sha = await hashFile(pickedFile, (done, total) => {
+      if (job === hashJob) {
+        $("fileInfo").textContent =
+          `正在计算 SHA-256 … ${(100 * done / Math.max(total, 1)).toFixed(1)}%`;
+      }
+    });
+    if (job !== hashJob) return;  // 期间又选了别的文件
+    pickedSha = sha;
+  } catch (e) {
+    if (job === hashJob) $("fileInfo").textContent = "哈希计算失败: " + e.message;
+    return;
+  }
   $("fileInfo").textContent =
     `${pickedFile.name} · ${pickedFile.size} 字节 (${fmtSize(pickedFile.size)})\nSHA-256: ${pickedSha}`;
   $("createBtn").disabled = false;
